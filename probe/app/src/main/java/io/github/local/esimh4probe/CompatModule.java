@@ -70,6 +70,12 @@ public final class CompatModule extends XposedModule {
     private static final ThreadLocal<Boolean> IN_GET_CARDS = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static final ThreadLocal<Boolean> IN_DIRECT_RIL = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static final ThreadLocal<Boolean> IN_RAW_PORT_CHECK = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static volatile ClassLoader phoneClassLoader = null;
+    private static final ExecutorService MODEM_GUARD_EXEC = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "EsimH4-ModemGuard");
+        t.setDaemon(true);
+        return t;
+    });
     private static final Method CURRENT_APP_METHOD;
 
     static {
@@ -144,10 +150,42 @@ public final class CompatModule extends XposedModule {
         return null;
     }
 
+    private static void scheduleModemStartupReconcile(Context ctx, ClassLoader loader) {
+        if (ctx == null || loader == null) return;
+        Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        MODEM_GUARD_EXEC.execute(() -> {
+            try {
+                ModemSimTypeGuard.ModemBackend backend = ModemSimTypeGuard.createPhoneBackend(appCtx, loader);
+                ModemSimTypeGuard.reconcileOnStartup(backend);
+            } catch (Throwable t) {
+                Log.w(TAG, "Modem startup reconcile skipped: " + t.getClass().getSimpleName());
+            }
+        });
+    }
+
     private static int applySim2EsimSwitch(Context ctx, boolean enableSim2) {
         if (ctx == null) return -1;
         long token = Binder.clearCallingIdentity();
         try {
+            ModemSimTypeGuard.ModemBackend modemBackend = phoneClassLoader != null
+                    ? ModemSimTypeGuard.createPhoneBackend(ctx, phoneClassLoader)
+                    : null;
+            // 若检测到高通基带 EFS 误锁在内置 eSIM 空焊盘（state=0），无论开/关先自愈切回物理 SIM2
+            if (modemBackend != null && ModemSimTypeGuard.isModemLockedToEsim(modemBackend.queryCurrentSimType())) {
+                ModemSimTypeGuard.forceRestorePhysicalSim2(modemBackend, enableSim2 ? "switch_on_heal" : "switch_off_heal");
+            }
+            TelephonyManager tm = ctx.getSystemService(TelephonyManager.class);
+            int sim2State = tm != null ? tm.getSimState(1) : TelephonyManager.SIM_STATE_UNKNOWN;
+            // 拔卡保护：SIM2 不在位时禁止触发开启切换，关闭时仅安全归零设置
+            if (sim2State == TelephonyManager.SIM_STATE_ABSENT) {
+                if (!enableSim2) {
+                    Settings.Secure.putInt(ctx.getContentResolver(), CardTypeGuard.KEY_ENABLE_ESIM, 0);
+                    ctx.getContentResolver().notifyChange(Settings.Secure.getUriFor(CardTypeGuard.KEY_ENABLE_ESIM), null);
+                    return 0;
+                }
+                Log.w(TAG, "eSIM switch rejected: SIM2 is ABSENT; refusing state change after card removal");
+                return -1;
+            }
             if (!CardTypeGuard.isEuiccForSwitch(ctx)) {
                 if (!enableSim2) {
                     Settings.Secure.putInt(ctx.getContentResolver(), CardTypeGuard.KEY_ENABLE_ESIM, 0);
@@ -311,6 +349,7 @@ public final class CompatModule extends XposedModule {
     }
 
     private void installPhoneHooks(ClassLoader loader) throws Exception {
+        phoneClassLoader = loader;
         Class<?> baseClass = loader.loadClass("com.android.phone.MiuiEsimManagerBase");
         Field mContextField = null;
         try {
@@ -325,6 +364,7 @@ public final class CompatModule extends XposedModule {
             Application app = (Application) chain.getArg(0);
             if (app != null && "com.android.phone".equals(app.getPackageName())) {
                 try {
+                    scheduleModemStartupReconcile(app, loader);
                     CardTypeGuard.start(app);
                 } catch (Throwable e) {
                     Log.e(TAG, "SIM2 observer unavailable", e);
@@ -336,6 +376,7 @@ public final class CompatModule extends XposedModule {
         Application existingApp = currentApp();
         if (existingApp != null && "com.android.phone".equals(existingApp.getPackageName())) {
             try {
+                scheduleModemStartupReconcile(existingApp, loader);
                 CardTypeGuard.start(existingApp);
             } catch (Throwable ignored) {
             }
@@ -410,7 +451,7 @@ public final class CompatModule extends XposedModule {
                         && method.getParameterCount() == 0 && method.getReturnType() == boolean.class) {
                     final boolean checkActiveState = "isEsimActive".equals(mName);
                     hook(method).intercept(chain -> {
-                        if (!active()) return chain.proceed();
+                        if (!active() || ModemSimTypeGuard.isBypassActive()) return chain.proceed();
                         Context ctx = resolvePhoneContext(phoneCtxField);
                         if (ctx == null || !CardTypeGuard.isEuicc(ctx)) return false;
                         if (!checkActiveState) return true;
@@ -437,6 +478,9 @@ public final class CompatModule extends XposedModule {
                         && method.getParameterTypes()[0] == int.class
                         && method.getReturnType() == int.class) {
                     hook(method).intercept(chain -> {
+                        if (ModemSimTypeGuard.isBypassActive()) {
+                            return chain.proceed();
+                        }
                         if (!active()) return chain.proceed();
                         int state = (int) chain.getArg(0);
                         if (state != 0 && state != 1) return chain.proceed();
@@ -445,7 +489,7 @@ public final class CompatModule extends XposedModule {
                     });
                 } else if ("getEsimGPIOState".equals(mName) && method.getParameterCount() == 0) {
                     hook(method).intercept(chain -> {
-                        if (!active()) return chain.proceed();
+                        if (!active() || ModemSimTypeGuard.isBypassActive()) return chain.proceed();
                         Context ctx = resolvePhoneContext(phoneCtxField);
                         return ctx != null && Settings.Secure.getInt(ctx.getContentResolver(), CardTypeGuard.KEY_ENABLE_ESIM, 0) == 1 ? 0 : 1;
                     });
@@ -645,6 +689,23 @@ public final class CompatModule extends XposedModule {
                             }
                             out.putBoolean("carrier_bridge", CardTypeGuard.isCarrierBridgeEnabled());
                             out.putBoolean("rewrite_text", CardTypeGuard.isRewriteTextEnabled());
+                            if (ctx != null && phoneClassLoader != null) {
+                                ModemSimTypeGuard.inspect(ModemSimTypeGuard.createPhoneBackend(ctx, phoneClassLoader))
+                                        .writeToBundle(out);
+                            }
+                            return out;
+                        }
+                        if ("restore_physical_sim2".equals(subcmd)) {
+                            if (ctx == null || phoneClassLoader == null) {
+                                out.putBoolean("ok", false);
+                                out.putString("error", "phone_context_unavailable");
+                                return out;
+                            }
+                            ModemSimTypeGuard.ModemBackend backend =
+                                    ModemSimTypeGuard.createPhoneBackend(ctx, phoneClassLoader);
+                            ModemSimTypeGuard.RestoreResult res =
+                                    ModemSimTypeGuard.forceRestorePhysicalSim2(backend, "manual_ctrl");
+                            res.writeToBundle(out);
                             return out;
                         }
                         if ("set_esim_state".equals(subcmd)) {

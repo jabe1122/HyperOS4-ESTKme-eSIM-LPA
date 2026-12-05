@@ -6,8 +6,8 @@ android {
         applicationId = "io.github.jabe1122.esimh4probe"
         minSdk = 33
         targetSdk = 35
-        versionCode = 601
-        versionName = "0.6.1"
+        versionCode = 602
+        versionName = "0.6.2-fix"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

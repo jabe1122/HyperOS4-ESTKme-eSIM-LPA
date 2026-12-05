@@ -67,10 +67,10 @@ put('system/product/etc/permissions/privapp-permissions-euicc.xml', '''<?xml ver
 
 put('module.prop', '''id=XiaomiEsimLPAHyperOS4
 name=Xiaomi eSIM LPA - HyperOS 4
-version=v0.6.1
-versionCode=601
+version=v0.6.2-fix
+versionCode=602
 author=Local HyperOS 4 eSIM Adaptation
-description=Removable eUICC (ESTKme / Xiaobai / 9eSIM / Xesim) in SIM2 on HyperOS 4. Native eSIM feature, Xiaomi LPA v4.1.0.1, Material 3 control switches, and SukiSU/KernelSU umount immunity.
+description=Removable eUICC (ESTKme / Xiaobai / 9eSIM / Xesim) in SIM2 on HyperOS 4. Includes QTI modem EFS physical SIM2 guard & recovery fix.
 ''')
 
 put('config', 'MODE=off\n')
@@ -378,7 +378,31 @@ apply_mode_on() {
   esac
 }
 
+restore_modem_physical_sim2() {
+  # 在撤销 ro.vendor.miui.support_esim 属性之前，先将高通基带 EFS 第二通道切回物理 SIM2
+  ctrl_out=$(content call --uri content://service-state --method xiaomi_esim_h4_ctrl --arg restore_physical_sim2 2>/dev/null)
+  if echo "$ctrl_out" | grep -q 'ok=true'; then
+    logmsg "Modem SIM2 physical channel restored via phone control hook."
+    return 0
+  fi
+  helper_apk="$MODDIR/compat.apk"
+  [ -f "$helper_apk" ] || helper_apk="$STATE/restore-helper.apk"
+  if [ -f "$helper_apk" ]; then
+    cli_out=$(CLASSPATH="$helper_apk" app_process /system/bin io.github.local.esimh4probe.Sim2Control restore-physical 2>/dev/null)
+    if echo "$cli_out" | grep -q 'RESTORE_PHYSICAL_OK=true'; then
+      logmsg "Modem SIM2 physical channel restored via Sim2Control."
+      return 0
+    fi
+  fi
+  am broadcast -a com.android.euicc.service.SIM_TYPE_UPDATE_ACTION \
+    --ei com.android.euicc.service.extra_slot_id 1 \
+    --ei com.android.euicc.service.extra_sim_type 0 >/dev/null 2>&1 || true
+  logmsg "Modem SIM2 physical channel restore broadcast dispatched (fallback)."
+  return 0
+}
+
 restore_settings() {
+  restore_modem_physical_sim2
   strip_lpa_updates
   cleanup_unprivileged_lpa
   sync_tester_off
@@ -586,6 +610,11 @@ case "$1" in
     fi
     echo "RESULT=OK"
     ;;
+  restore_physical)
+    restore_modem_physical_sim2
+    echo "RESULT=RESTORE_PHYSICAL_OK"
+    echo "SIM_STATE=$(getprop gsm.sim.state)"
+    ;;
   *)
     read_mode
     if [ "$MODE" = on ]; then
@@ -619,6 +648,16 @@ while [ "$(getprop sys.boot_completed)" != 1 ] && [ "$count" -lt 180 ]; do
 done
 [ "$(getprop sys.boot_completed)" = 1 ] || exit 0
 if [ ! -d "$MODDIR" ] || [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+  restore_ctrl=$(content call --uri content://service-state --method xiaomi_esim_h4_ctrl --arg restore_physical_sim2 2>/dev/null)
+  if ! echo "$restore_ctrl" | grep -q 'ok=true'; then
+    if [ -f "$STATE/restore-helper.apk" ]; then
+      CLASSPATH="$STATE/restore-helper.apk" app_process /system/bin io.github.local.esimh4probe.Sim2Control restore-physical >/dev/null 2>&1 || true
+    else
+      am broadcast -a com.android.euicc.service.SIM_TYPE_UPDATE_ACTION \
+        --ei com.android.euicc.service.extra_slot_id 1 \
+        --ei com.android.euicc.service.extra_sim_type 0 >/dev/null 2>&1 || true
+    fi
+  fi
   if [ -f "$STATE/originals.saved" ]; then
     value=$(cat "$STATE/secure.original")
     case "$value" in
@@ -663,7 +702,7 @@ MODDIR=${0%/*}
 read_mode
 read_umount_guard
 read_tester_enabled
-echo "version=v0.6.1"
+echo "version=v0.6.2-fix"
 echo "mode=$MODE"
 echo "umount_guard=$UMOUNT_GUARD"
 echo "tester_enabled=$TESTER_ENABLED"
@@ -684,6 +723,9 @@ pm path io.github.jabe1122.esimh4probe
 pm path io.github.local.esimh4tester
 service list | grep -i euicc
 echo "sim_state=$(getprop gsm.sim.state)"
+if [ -f "$MODDIR/compat.apk" ]; then
+  CLASSPATH="$MODDIR/compat.apk" app_process /system/bin io.github.local.esimh4probe.Sim2Control modem-status 2>/dev/null || true
+fi
 ''')
 
 put('uninstall.sh', r'''#!/system/bin/sh
@@ -708,7 +750,7 @@ shutil.copy2(PREBUILT_LPA, lpa_target)
 shutil.copy2(COMPAT_APK, MOD / 'compat.apk')
 shutil.copy2(TESTER_APK, MOD / 'tester.apk')
 
-zip_path = OUT / 'XiaomiEsimLPA-HyperOS4-v0.6.1.zip'
+zip_path = OUT / 'XiaomiEsimLPA-HyperOS4-v0.6.2-fix.zip'
 with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
     for p in sorted(MOD.rglob('*')):
         if p.is_file():

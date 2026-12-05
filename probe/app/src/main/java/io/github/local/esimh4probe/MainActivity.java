@@ -86,6 +86,7 @@ public final class MainActivity extends Activity {
     private LinearLayout btnManageEsim;
     private LinearLayout btnMobileNetwork;
     private LinearLayout btnLaunchTester;
+    private LinearLayout btnRestorePhysical;
 
     // 4. Segmented Feature Switch Rows
     private M3Ui.SwitchRow rowSystemEsim;
@@ -453,6 +454,20 @@ public final class MainActivity extends Activity {
         secBtnRow.addView(btnLaunchTester);
         simCard.addView(secBtnRow);
 
+        btnRestorePhysical = M3Ui.createActionButton(
+                this,
+                palette,
+                M3Ui.ButtonStyle.TONAL,
+                R.drawable.ic_refresh_24,
+                "恢复 SIM2 物理通道（基带防呆修复）",
+                44,
+                this::confirmRestorePhysicalSim2);
+        LinearLayout.LayoutParams restorePhysLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        restorePhysLp.topMargin = M3Ui.dp(this, 8);
+        btnRestorePhysical.setLayoutParams(restorePhysLp);
+        simCard.addView(btnRestorePhysical);
+
         contentCol.addView(simCard);
 
         // 4. Core Runtime Switches (Zero-Root Instant Switches, Segmented 24dp/6dp Group)
@@ -712,6 +727,66 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> showSnack(
                         "无法拉起小米 eSIM 管理页" + (err.isEmpty() ? "" : " (" + err + ")")));
             }
+        });
+    }
+
+    private void confirmRestorePhysicalSim2() {
+        M3Ui.showM3Dialog(
+                this,
+                palette,
+                "恢复卡槽 2 物理通道",
+                "此操作将向高通基带下发原生物理选择指令（setEsimState(1) -> [PHYSICAL, PHYSICAL]），"
+                        + "用于解除国行机型 EFS 误切至内置空焊盘导致的 SIM2 失联（CARDSTATE_ABSENT）。\n\n"
+                        + "执行前请确认卡槽 2 已插入卡片，执行后将以实际 gsm.sim.state 状态为准。",
+                false,
+                "立即恢复",
+                this::triggerRestorePhysicalSim2,
+                "取消");
+    }
+
+    private void triggerRestorePhysicalSim2() {
+        setBusy(true);
+        IO_EXEC.execute(() -> {
+            Bundle res = ProbeInspector.callPhoneCtrl(MainActivity.this, "restore_physical_sim2", null);
+            boolean ok = res != null && res.getBoolean("ok", false);
+            String path = res != null ? res.getString("restore_path", "") : "";
+            int rc = res != null ? res.getInt("rc", -1) : -1;
+            if (!ok) {
+                // 若 phone Hook 未激活，回退调用 Root action.sh restore_physical
+                try {
+                    java.lang.Process p = new ProcessBuilder("su", "-c", "sh " + ACTION_SCRIPT + " restore_physical")
+                            .redirectErrorStream(true)
+                            .start();
+                    if (p.waitFor(15, TimeUnit.SECONDS)) {
+                        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                        if (p.exitValue() == 0 && out.contains("RESULT=RESTORE_PHYSICAL_OK")) {
+                            ok = true;
+                            path = "root_action_script";
+                            rc = 0;
+                        }
+                    } else {
+                        p.destroyForcibly();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                Thread.sleep(600);
+            } catch (InterruptedException ignored) {
+            }
+            final boolean finalOk = ok;
+            final String finalPath = path;
+            final int finalRc = rc;
+            runOnUiThread(() -> {
+                setBusy(false);
+                String gsmState = ProbeInspector.getProp("gsm.sim.state", "");
+                if (finalOk) {
+                    showSnack("已下发物理 SIM2 恢复指令（" + finalPath + "，gsm.sim.state=" + gsmState + "）");
+                } else {
+                    showSnack("物理 SIM2 恢复失败（rc=" + finalRc + "），请确认电话 Hook 或 Root 权限");
+                }
+                refreshDashboard();
+            });
         });
     }
 
@@ -1121,7 +1196,12 @@ public final class MainActivity extends Activity {
             }
 
             // 2. Bind Conditional Actionable Alert Banner
-            if (moduleActive && !lpaPrivMounted) {
+            boolean modemMismatch = r.optBoolean("modemMismatch", false);
+            if (modemMismatch) {
+                cardAlertBanner.setVisibility(View.VISIBLE);
+                tvAlertMessage.setText("检测到高通基带 EFS 当前停留在内置 eSIM 通道（state=0 / [PHYSICAL, ESIM]），"
+                        + "可能导致物理卡槽 2 报 ABSENT 失联。请点击下方「恢复 SIM2 物理通道」一键切回物理卡槽。");
+            } else if (moduleActive && !lpaPrivMounted) {
                 cardAlertBanner.setVisibility(View.VISIBLE);
                 tvAlertMessage.setText("LPA 系统特权挂载未生效：KernelSU / SukiSU 用户请确认已安装并启用 Hybrid Mount 或 meta-overlayfs 元模块（澎湃 OS 4 原厂多层 Overlay 分区不建议使用 Magic Mount-rs），重启手机后生效。");
             } else if (moduleActive && !phoneHook) {

@@ -26,8 +26,8 @@ import org.json.JSONObject;
  * app_process CLI invocations remain lightweight and dependency-free).
  */
 public final class ProbeInspector {
-    static final String MODULE_VERSION = "v0.6.1";
-    static final int MODULE_VERSION_CODE = 601;
+    static final String MODULE_VERSION = "v0.6.2-fix";
+    static final int MODULE_VERSION_CODE = 602;
     static final String TESTER_PKG = "io.github.local.esimh4tester";
     static final String LPA_PKG = "com.miui.euicc";
     static final Uri PHONE_CTRL_URI = Uri.parse("content://service-state");
@@ -247,6 +247,11 @@ public final class ProbeInspector {
             boolean phoneHookActive = false;
             boolean phoneHasActiveSub = false;
             String phoneCarrierName = "";
+            int modemSimType = ModemSimTypeGuard.MI_SIM_TYPE_UNKNOWN;
+            String modemSelectionArray = "UNKNOWN";
+            int lastSetSimTypeRc = Integer.MIN_VALUE;
+            String lastRestorePath = "none";
+            boolean modemMismatch = false;
             Bundle phoneStatus = callPhoneCtrl(ctx, "status", null);
             if (phoneStatus != null && phoneStatus.getBoolean("ok", false)) {
                 phoneHookActive = phoneStatus.getBoolean("phone_hook", false);
@@ -256,6 +261,11 @@ public final class ProbeInspector {
                 rewriteText = phoneStatus.getBoolean("rewrite_text", rewriteText);
                 phoneHasActiveSub = phoneStatus.getBoolean("sim2_has_active_sub", false);
                 phoneCarrierName = phoneStatus.getString("sim2_carrier_name", "");
+                modemSimType = phoneStatus.getInt("modem_sim_type", modemSimType);
+                modemSelectionArray = phoneStatus.getString("modem_selection_array", modemSelectionArray);
+                lastSetSimTypeRc = phoneStatus.getInt("last_set_sim_type_rc", lastSetSimTypeRc);
+                lastRestorePath = phoneStatus.getString("last_restore_path", lastRestorePath);
+                modemMismatch = phoneStatus.getBoolean("modem_mismatch", false);
             }
             out.put("phoneHookActive", phoneHookActive);
             out.put("lpaHookActive", lpaPrivMounted && pingLpaHook(ctx));
@@ -263,6 +273,14 @@ public final class ProbeInspector {
             out.put("esimSwitch", esimSwitch);
             out.put("carrierBridgeEnabled", carrierBridge);
             out.put("rewriteTextEnabled", rewriteText);
+            out.put("modemSimType", modemSimType);
+            out.put("modemSelectionArray", modemSelectionArray);
+            out.put("gsmSimState", getProp("gsm.sim.state", ""));
+            if (lastSetSimTypeRc != Integer.MIN_VALUE) {
+                out.put("lastSetSimTypeRc", lastSetSimTypeRc);
+            }
+            out.put("lastRestorePath", lastRestorePath);
+            out.put("modemMismatch", modemMismatch);
 
             TelephonyManager tm = ctx.getSystemService(TelephonyManager.class);
             int sim2State = TelephonyManager.SIM_STATE_UNKNOWN;
